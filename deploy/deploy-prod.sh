@@ -16,25 +16,123 @@ RUNTIME_DIR="${INSTALL_DIR}/.runtime"
 CONFIG_EXAMPLE="${DEPLOY_DIR}/config.example.yaml"
 CONFIG_FILE="${DEPLOY_DIR}/config.yaml"
 PROD_COMPOSE_FILE="${DEPLOY_DIR}/compose.prod.yaml"
-PROD_PROJECT_NAME="${CPR_COMPOSE_PROJECT:-codex-proxy-rs-prod}"
+
+# 记录本次调用显式传入的环境变量；未显式传入的项会优先复用已生成的 compose.prod.yaml / config.yaml，最后才回退脚本默认值
+_ARG_PROD_PROJECT_NAME="${CPR_COMPOSE_PROJECT:-}"
+_ARG_SHARED_NETWORK="${SHARED_NETWORK:-}"
+_ARG_SHARED_PG_SERVICE="${SHARED_PG_SERVICE:-}"
+_ARG_SHARED_REDIS_SERVICE="${SHARED_REDIS_SERVICE:-}"
+_ARG_CPR_BIND_HOST="${CPR_BIND_HOST:-}"
+_ARG_CPR_HOST_PORT="${CPR_HOST_PORT:-}"
+_ARG_CPR_IMAGE="${CPR_IMAGE:-}"
+_ARG_CPR_WEB_BASE_PATH="${CPR_WEB_BASE_PATH:-}"
+_ARG_CPR_DB_NAME="${CPR_DB_NAME:-}"
+_ARG_CPR_DB_USER="${CPR_DB_USER:-}"
+_ARG_CPR_REDIS_DB="${CPR_REDIS_DB:-}"
+
+PROD_PROJECT_NAME="${_ARG_PROD_PROJECT_NAME:-codex-proxy-rs-prod}"
 
 SHARED_INFRA_DIR="${SHARED_INFRA_DIR:-/opt/sub2api/deploy-ray}"
 SHARED_ENV_FILE="${SHARED_ENV_FILE:-${SHARED_INFRA_DIR}/.env}"
 SHARED_INFRA_COMPOSE="${SHARED_INFRA_DIR}/compose.infra.yml"
 SHARED_INFRA_PROJECT="${SHARED_INFRA_PROJECT:-sub2api-ray-infra}"
-SHARED_NETWORK="${SHARED_NETWORK:-sub2api-ray-shared}"
-SHARED_PG_SERVICE="${SHARED_PG_SERVICE:-ray-postgres}"
-SHARED_REDIS_SERVICE="${SHARED_REDIS_SERVICE:-ray-redis}"
+SHARED_NETWORK="${_ARG_SHARED_NETWORK:-sub2api-ray-shared}"
+SHARED_PG_SERVICE="${_ARG_SHARED_PG_SERVICE:-ray-postgres}"
+SHARED_REDIS_SERVICE="${_ARG_SHARED_REDIS_SERVICE:-ray-redis}"
 
 # 注意：生产主机 8080/8081 已分配给 sub2api，13000/13001 已分配给 new-api，18080 已被占用
-CPR_BIND_HOST="${CPR_BIND_HOST:-127.0.0.1}"
-CPR_HOST_PORT="${CPR_HOST_PORT:-18090}"
-CPR_IMAGE="${CPR_IMAGE:-codex-proxy-rs:ray}"
-CPR_WEB_BASE_PATH="${CPR_WEB_BASE_PATH:-/}"
+CPR_BIND_HOST="${_ARG_CPR_BIND_HOST:-127.0.0.1}"
+CPR_HOST_PORT="${_ARG_CPR_HOST_PORT:-18090}"
+CPR_IMAGE="${_ARG_CPR_IMAGE:-codex-proxy-rs:ray}"
+CPR_WEB_BASE_PATH="${_ARG_CPR_WEB_BASE_PATH:-/}"
 
-CPR_DB_NAME="${CPR_DB_NAME:-codex_proxy}"
-CPR_DB_USER="${CPR_DB_USER:-codex_proxy}"
-CPR_REDIS_DB="${CPR_REDIS_DB:-1}"
+CPR_DB_NAME="${_ARG_CPR_DB_NAME:-codex_proxy}"
+CPR_DB_USER="${_ARG_CPR_DB_USER:-codex_proxy}"
+CPR_REDIS_DB="${_ARG_CPR_REDIS_DB:-1}"
+
+load_persisted_settings() {
+  [[ -f "$PROD_COMPOSE_FILE" || -f "$CONFIG_FILE" ]] || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+
+  local line key val
+  while IFS='=' read -r key val; do
+    val="${val%$'\r'}"
+    [[ -n "$key" && -n "$val" ]] || continue
+    case "$key" in
+      PROD_PROJECT_NAME) [[ -z "$_ARG_PROD_PROJECT_NAME" ]] && PROD_PROJECT_NAME="$val" ;;
+      SHARED_NETWORK)    [[ -z "$_ARG_SHARED_NETWORK" ]]    && SHARED_NETWORK="$val" ;;
+      SHARED_PG_SERVICE) [[ -z "$_ARG_SHARED_PG_SERVICE" ]] && SHARED_PG_SERVICE="$val" ;;
+      SHARED_REDIS_SERVICE) [[ -z "$_ARG_SHARED_REDIS_SERVICE" ]] && SHARED_REDIS_SERVICE="$val" ;;
+      CPR_BIND_HOST)     [[ -z "$_ARG_CPR_BIND_HOST" ]]     && CPR_BIND_HOST="$val" ;;
+      CPR_HOST_PORT)     [[ -z "$_ARG_CPR_HOST_PORT" ]]     && CPR_HOST_PORT="$val" ;;
+      CPR_IMAGE)         [[ -z "$_ARG_CPR_IMAGE" ]]         && CPR_IMAGE="$val" ;;
+      CPR_WEB_BASE_PATH) [[ -z "$_ARG_CPR_WEB_BASE_PATH" ]] && CPR_WEB_BASE_PATH="$val" ;;
+      CPR_DB_NAME)       [[ -z "$_ARG_CPR_DB_NAME" ]]       && CPR_DB_NAME="$val" ;;
+      CPR_DB_USER)       [[ -z "$_ARG_CPR_DB_USER" ]]       && CPR_DB_USER="$val" ;;
+      CPR_REDIS_DB)      [[ -z "$_ARG_CPR_REDIS_DB" ]]      && CPR_REDIS_DB="$val" ;;
+    esac
+  done < <(
+    python3 - "$PROD_COMPOSE_FILE" "$CONFIG_FILE" <<'PY'
+import os
+import re
+import sys
+
+compose_path, config_path = sys.argv[1], sys.argv[2]
+found = {}
+
+def parse_urls(text: str) -> None:
+    active = "\n".join(
+        line for line in text.splitlines() if not line.lstrip().startswith("#")
+    )
+    m = re.search(
+        r"(?:CPR_DATABASE_URL|url):\s*['\"]?postgres://([a-z_][a-z0-9_]*)@([^:/'\"]+?):5432/([a-z_][a-z0-9_]*)['\"]?",
+        active,
+    )
+    if m:
+        found.setdefault("CPR_DB_USER", m.group(1))
+        found.setdefault("SHARED_PG_SERVICE", m.group(2))
+        found.setdefault("CPR_DB_NAME", m.group(3))
+    m = re.search(
+        r"(?:CPR_REDIS_URL|url):\s*['\"]?redis://(?:[^@/'\"]+@)?([^:/'\"]+?):6379/([0-9]+)['\"]?",
+        active,
+    )
+    if m:
+        found.setdefault("SHARED_REDIS_SERVICE", m.group(1))
+        found.setdefault("CPR_REDIS_DB", m.group(2))
+
+if os.path.isfile(compose_path):
+    with open(compose_path, "r", encoding="utf-8") as fh:
+        ctext = fh.read()
+    m = re.search(r"^name:\s*(\S+)\s*$", ctext, re.MULTILINE)
+    if m:
+        found["PROD_PROJECT_NAME"] = m.group(1)
+    m = re.search(r"^\s*image:\s*(\S+)\s*$", ctext, re.MULTILINE)
+    if m:
+        found["CPR_IMAGE"] = m.group(1).strip("'\"")
+    m = re.search(r"^\s*CPR_WEB_BASE_PATH:\s*\$\{CPR_WEB_BASE_PATH:-([^}]+)\}\s*$", ctext, re.MULTILINE)
+    if m:
+        found["CPR_WEB_BASE_PATH"] = m.group(1)
+    m = re.search(r"^\s*-\s*['\"]?(\[[^\]]+\]|[^:'\"\s]+):([0-9]+):8080['\"]?\s*$", ctext, re.MULTILINE)
+    if m:
+        found["CPR_BIND_HOST"] = m.group(1)
+        found["CPR_HOST_PORT"] = m.group(2)
+    m = re.search(r"^networks:\s*\n\s+shared:\s*\n\s+name:\s*(\S+)\s*$", ctext, re.MULTILINE)
+    if m:
+        found["SHARED_NETWORK"] = m.group(1).strip("'\"")
+    parse_urls(ctext)
+
+if os.path.isfile(config_path):
+    with open(config_path, "r", encoding="utf-8") as fh:
+        parse_urls(fh.read())
+
+for k, v in found.items():
+    if "\n" not in v and "\r" not in v:
+        print(f"{k}={v}")
+PY
+  )
+}
+
+load_persisted_settings
 
 ADMIN_USERNAME="${ADMIN_USERNAME:-admin@cpr.local}"
 ADMIN_PASSWORD="${ADMIN_PASSWORD:-}"
@@ -66,7 +164,7 @@ usage() {
   status      查看容器状态及本机 /readyz、/healthz 探测结果
   logs        跟随查看容器日志（应用文件日志位于 .runtime/logs/）
 
-常用环境变量（按需在首次 init 或 build 前传入）:
+常用环境变量（首次 init / deploy 时传入即持久化到 deploy/compose.prod.yaml 与 deploy/config.yaml，后续 build / up / status / restart 自动沿用，无需重复传入）:
   CPR_HOST_PORT       宿主机监听端口（默认: 18090，避开已占用的 8080/8081/13000/13001/18080）
   CPR_BIND_HOST       宿主机绑定地址（默认: 127.0.0.1）
   CPR_REDIS_DB        共享 Redis 逻辑库编号（默认: 1，与 sub2api 默认库 0 隔离）
@@ -198,20 +296,20 @@ port_in_use_by_other() {
       return 1
     fi
   fi
-  python3 - "$port" <<'PY'
+  python3 - "$CPR_BIND_HOST" "$port" <<'PY'
 import socket
 import sys
 
-port = int(sys.argv[1])
-for family, addr in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET, "0.0.0.0")):
-    s = socket.socket(family, socket.SOCK_STREAM)
-    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    try:
-        if addr == "127.0.0.1":
-            if s.connect_ex((addr, port)) == 0:
-                sys.exit(0)
-    finally:
-        s.close()
+bind_host = sys.argv[1].strip("[]")
+port = int(sys.argv[2])
+probe_host = "127.0.0.1" if bind_host in ("0.0.0.0", "") else ("::1" if bind_host == "::" else bind_host)
+family = socket.AF_INET6 if ":" in probe_host else socket.AF_INET
+s = socket.socket(family, socket.SOCK_STREAM)
+try:
+    if s.connect_ex((probe_host, port)) == 0:
+        sys.exit(0)
+finally:
+    s.close()
 sys.exit(1)
 PY
 }
@@ -526,27 +624,34 @@ cmd_init() {
   redis_password="$(read_env_value "$SHARED_ENV_FILE" "REDIS_PASSWORD")"
 
   if [[ -f "$CONFIG_FILE" ]]; then
-    warn "检测到已有 ${CONFIG_FILE}，保留现有配置与管理员密码。"
+    warn "检测到已有 ${CONFIG_FILE}，保留现有数据库凭据与管理员密码，并同步连接地址（port=${CPR_HOST_PORT}, redis_db=${CPR_REDIS_DB}）。"
     db_password="$(read_existing_db_password)" \
       || die "无法从现有 ${CONFIG_FILE} 解析 store.database.password，请人工检查配置。"
     validate_store_password "store.database.password" "$db_password"
     ensure_postgres_role_and_db "$db_password"
-    python3 - "$CONFIG_FILE" "$redis_password" <<'PY'
+    local pg_url="postgres://${CPR_DB_USER}@${SHARED_PG_SERVICE}:5432/${CPR_DB_NAME}"
+    local redis_url="redis://${SHARED_REDIS_SERVICE}:6379/${CPR_REDIS_DB}"
+    python3 - "$CONFIG_FILE" "$redis_password" "$pg_url" "$redis_url" <<'PY'
 import re
 import sys
 
-path, redis_pw = sys.argv[1], sys.argv[2]
-sq = "'" + redis_pw.replace("'", "''") + "'"
+path, redis_pw, pg_url, redis_url = sys.argv[1:5]
+
+def sq(val: str) -> str:
+    return "'" + val.replace("'", "''") + "'"
+
 with open(path, "r", encoding="utf-8") as fh:
     text = fh.read()
-updated, count = re.subn(
-    r"^(\s*password:\s*&redis_password\s*)'(?:''|[^'])*'",
-    rf"\1{sq}",
-    text,
-    count=1,
-    flags=re.MULTILINE,
-)
-if count == 1 and updated != text:
+
+updated = text
+for pattern, repl in (
+    (r"^(\s*url:\s*)'postgres://(?:''|[^'])*'", rf"\1{sq(pg_url)}"),
+    (r"^(\s*url:\s*)'redis://(?:''|[^'])*'", rf"\1{sq(redis_url)}"),
+    (r"^(\s*password:\s*&redis_password\s*)'(?:''|[^'])*'", rf"\1{sq(redis_pw)}"),
+):
+    updated, _ = re.subn(pattern, repl, updated, count=1, flags=re.MULTILINE)
+
+if updated != text:
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(updated)
 PY
@@ -617,14 +722,25 @@ cmd_build() {
     prod_compose build codex-proxy-rs
 }
 
+probe_base_url() {
+  local host="$CPR_BIND_HOST"
+  case "$host" in
+    0.0.0.0|"") host="127.0.0.1" ;;
+    "::")       host="[::1]" ;;
+    *:*)        [[ "$host" == \[*\] ]] || host="[${host}]" ;;
+  esac
+  printf 'http://%s:%s' "$host" "$CPR_HOST_PORT"
+}
+
 wait_for_service() {
   local deadline=$((SECONDS + WAIT_TIMEOUT))
-  local ready_code="" health_code=""
+  local ready_code="" health_code="" base_url
+  base_url="$(probe_base_url)"
 
-  info "等待网关完成数据库迁移并监听 http://127.0.0.1:${CPR_HOST_PORT}/readyz（超时 ${WAIT_TIMEOUT}s）..."
+  info "等待网关完成数据库迁移并监听 ${base_url}/readyz（超时 ${WAIT_TIMEOUT}s）..."
   while (( SECONDS < deadline )); do
-    ready_code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:${CPR_HOST_PORT}/readyz" || true)"
-    health_code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:${CPR_HOST_PORT}/healthz" || true)"
+    ready_code="$(curl -g -s -o /dev/null -w '%{http_code}' --max-time 5 "${base_url}/readyz" || true)"
+    health_code="$(curl -g -s -o /dev/null -w '%{http_code}' --max-time 5 "${base_url}/healthz" || true)"
     if [[ "$ready_code" == "204" && "$health_code" == "204" ]]; then
       log "服务就绪校验通过: /readyz=204, /healthz=204"
       return 0
@@ -696,10 +812,11 @@ cmd_stop() {
 cmd_status() {
   check_base_requirements
   prod_compose ps
-  local ready_code health_code
-  ready_code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:${CPR_HOST_PORT}/readyz" || true)"
-  health_code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:${CPR_HOST_PORT}/healthz" || true)"
-  info "HTTP 探针 (127.0.0.1:${CPR_HOST_PORT}): /readyz=${ready_code:-ERR}, /healthz=${health_code:-ERR}"
+  local ready_code health_code base_url
+  base_url="$(probe_base_url)"
+  ready_code="$(curl -g -s -o /dev/null -w '%{http_code}' --max-time 5 "${base_url}/readyz" || true)"
+  health_code="$(curl -g -s -o /dev/null -w '%{http_code}' --max-time 5 "${base_url}/healthz" || true)"
+  info "HTTP 探针 (${base_url}): /readyz=${ready_code:-ERR}, /healthz=${health_code:-ERR}"
 }
 
 cmd_logs() {

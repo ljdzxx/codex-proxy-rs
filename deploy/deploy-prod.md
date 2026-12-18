@@ -65,7 +65,7 @@ cd /opt/codex-proxy-rs
 sudo bash deploy/deploy-prod.sh deploy
 ```
 
-需要自定义宿主机端口、管理员初始密码或 URL 子路径时，在首次执行时传入环境变量：
+需要自定义宿主机端口、Redis 逻辑库、管理员初始密码或 URL 子路径时，在首次 `init` 或 `deploy` 时传入环境变量（参数会持久化到 `deploy/compose.prod.yaml` 与 `deploy/config.yaml`，后续 `build`、`up`、`restart`、`status` 和再次 `init` 都会自动沿用，无需重复传入）：
 
 ```bash
 cd /opt/codex-proxy-rs
