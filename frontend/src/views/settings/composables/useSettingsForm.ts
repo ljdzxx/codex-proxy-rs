@@ -1,6 +1,6 @@
-import type { ProtectionDraft } from '../components/error-protection/policy'
+import type { ProtectionDraft, SessionProtectionDraft } from '../components/error-protection/policy'
 import type { rotationOptions } from '../constants'
-import type { AccountAffinity, CodexPrivacyPolicy, OpenAiRequestCountry, PromptRewriteRule, ProviderRequestProfiles, QuotaResetConfig, SmartSchedulingConfig } from '@/api'
+import type { AccountAffinity, CodexPrivacyPolicy, OpenAiRequestCountry, OverloadWaitAction, PromptRewriteRule, ProviderRequestProfiles, QuotaResetConfig, SmartSchedulingConfig } from '@/api'
 import { cloneDeep, isEqual } from 'es-toolkit'
 import { computed, reactive, ref, shallowRef } from 'vue'
 import { detectRequestLocation, getSettings, updateSettings } from '@/api'
@@ -60,6 +60,7 @@ export function useSettingsForm() {
     maxConcurrentPerAccount: null as number | null,
     openaiGuardianReservedConcurrency: null as number | null,
     accountAffinity: '' as AccountAffinity | '',
+    migrateSessionOnAccountLoss: true,
     maxAccountRotations: null as number | null,
     maxSameAccountRetries: null as number | null,
     sessionAffinityTtlHours: null as number | null,
@@ -69,9 +70,12 @@ export function useSettingsForm() {
     accountQueueTimeoutSeconds: null as number | null,
     switchAccountOnQueueFailure: false,
     maxRetryAfterSeconds: null as number | null,
+    overloadWaitAction: 'switch_account' as OverloadWaitAction,
+    overloadRetryDelaysSeconds: [] as string[],
     responsesMaxDecompressedBodyMiB: null as number | null,
 
     rotationStrategy: '' as RotationStrategy | '',
+    requireCodexClient: false,
     minCodexDesktopVersion: '',
     minCodexCliVersion: '',
     usageRetentionDays: 31 as number | null,
@@ -88,6 +92,14 @@ export function useSettingsForm() {
       probeEnabled: true,
       probeModel: '',
     } as ProtectionDraft,
+    sessionErrorProtection: {
+      enabled: false,
+      rules: [],
+      threshold: 3,
+      windowSeconds: 600,
+      durationSeconds: 3600,
+      message: 'This session is frozen. Try again in {remaining_seconds} seconds',
+    } as SessionProtectionDraft,
     accountWarmupEnabled: false,
     accountWarmupCron: [] as string[],
     accountWarmupModel: '',
@@ -164,6 +176,7 @@ export function useSettingsForm() {
     form.maxConcurrentPerAccount = data.maxConcurrentPerAccount
     form.openaiGuardianReservedConcurrency = data.openaiGuardianReservedConcurrency
     form.accountAffinity = data.accountAffinity
+    form.migrateSessionOnAccountLoss = data.migrateSessionOnAccountLoss
     form.maxAccountRotations = data.maxAccountRotations
     form.maxSameAccountRetries = data.maxSameAccountRetries
     form.sessionAffinityTtlHours = data.sessionAffinityTtlHours
@@ -173,6 +186,8 @@ export function useSettingsForm() {
     form.accountQueueTimeoutSeconds = data.accountQueueTimeoutSeconds
     form.switchAccountOnQueueFailure = data.switchAccountOnQueueFailure
     form.maxRetryAfterSeconds = data.maxRetryAfterSeconds
+    form.overloadWaitAction = data.overloadWaitAction
+    form.overloadRetryDelaysSeconds = data.overloadRetryDelaysSeconds.map(String)
     form.responsesMaxDecompressedBodyMiB = data.responsesMaxDecompressedBodyBytes / MIB
 
     form.smartScheduling = { ...data.smartScheduling }
@@ -180,6 +195,7 @@ export function useSettingsForm() {
     quotaResetWindowWeightsDefaults.value = { ...data.quotaResetWindowWeightsDefaults }
     smartSchedulingDefaults.value = { ...data.smartSchedulingDefaults }
     form.rotationStrategy = data.rotationStrategy
+    form.requireCodexClient = data.requireCodexClient
     form.minCodexDesktopVersion = data.minCodexDesktopVersion ?? ''
     form.providerRequestProfiles = cloneDeep(data.providerRequestProfiles)
     form.minCodexCliVersion = data.minCodexCliVersion ?? ''
@@ -187,6 +203,7 @@ export function useSettingsForm() {
     form.opsEventRetentionDays = data.opsEventRetentionDays
     form.auditRetentionDays = data.auditRetentionDays
     form.promptRewriteRules = cloneDeep(data.promptRewriteRules ?? [])
+    form.sessionErrorProtection = cloneDeep(data.sessionErrorProtection)
     form.accountErrorProtection = {
       ...cloneDeep(data.accountErrorProtection),
       probeModel: data.accountErrorProtection.probeModel ?? '',
@@ -327,6 +344,7 @@ export function useSettingsForm() {
         maxConcurrentPerAccount: maxConcurrentPerAccount!,
         openaiGuardianReservedConcurrency: openaiGuardianReservedConcurrency!,
         accountAffinity: accountAffinity as AccountAffinity,
+        migrateSessionOnAccountLoss: form.migrateSessionOnAccountLoss,
         maxAccountRotations: maxAccountRotations!,
         maxSameAccountRetries: maxSameAccountRetries!,
         sessionAffinityTtlHours: sessionAffinityTtlHours!,
@@ -336,16 +354,26 @@ export function useSettingsForm() {
         accountQueueTimeoutSeconds: accountQueueTimeoutSeconds!,
         switchAccountOnQueueFailure: form.switchAccountOnQueueFailure,
         maxRetryAfterSeconds: maxRetryAfterSeconds!,
+        overloadWaitAction: form.overloadWaitAction,
+        overloadRetryDelaysSeconds: form.overloadRetryDelaysSeconds.map(Number),
         responsesMaxDecompressedBodyBytes: responsesMaxDecompressedBodyMiB! * MIB,
         rotationStrategy: rotationStrategy as RotationStrategy,
         smartScheduling: { ...smartScheduling },
         quotaResetWindowWeights: { ...quotaResetWindowWeights },
+        requireCodexClient: form.requireCodexClient,
         minCodexDesktopVersion: form.minCodexDesktopVersion.trim() || null,
         minCodexCliVersion: form.minCodexCliVersion.trim() || null,
         usageRetentionDays: usageRetentionDays!,
         opsEventRetentionDays: form.opsEventRetentionDays,
         auditRetentionDays: form.auditRetentionDays,
         promptRewriteRules: form.promptRewriteRules,
+        sessionErrorProtection: {
+          ...cloneDeep(form.sessionErrorProtection),
+          threshold: form.sessionErrorProtection.threshold!,
+          windowSeconds: form.sessionErrorProtection.windowSeconds!,
+          durationSeconds: form.sessionErrorProtection.durationSeconds!,
+          message: trimProtectionText(form.sessionErrorProtection.message),
+        },
         accountErrorProtection: {
           ...cloneDeep(form.accountErrorProtection),
           threshold: form.accountErrorProtection.threshold!,

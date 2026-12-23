@@ -20,6 +20,7 @@ use super::retry::{
     PrepareFailure, PrepareRetry, RetryBudget, RoutingBudget, StreamFailure, StreamRetry,
     is_return_error_retry,
 };
+use super::session_protection::SessionGuard;
 use crate::engine::continuation::{
     ContinuationBinding, NativeContinuationPin, NativeContinuationScope, PreviousResponseId,
 };
@@ -59,6 +60,7 @@ enum AccountSelection {
 }
 
 pub(super) struct CoordinationExtensions {
+    session_protection: Option<SessionGuard>,
     response_control: Option<super::response_control::ResponseControl>,
     continuation: Option<ContinuationBinding>,
     observation: Option<RequestObservationDispatch>,
@@ -74,6 +76,11 @@ pub(super) struct CoordinationExtensions {
 }
 
 impl CoordinationExtensions {
+    pub(super) fn with_session_protection(mut self, guard: Option<SessionGuard>) -> Self {
+        self.session_protection = guard;
+        self
+    }
+
     pub(super) fn with_upstream_adapters(
         mut self,
         plan: Option<super::upstream_adapter::FrozenUpstreamAdapterPlan>,
@@ -96,6 +103,7 @@ impl CoordinationExtensions {
     ) -> Self {
         Self {
             continuation,
+            session_protection: None,
             response_control: None,
             observation,
             request_policy: None,
@@ -257,6 +265,7 @@ where
         cancellation: CancellationToken,
     ) -> Result<ResponseExecutionSession<S>, EngineError> {
         let CoordinationExtensions {
+            session_protection,
             response_control,
             continuation,
             observation: request_observation,
@@ -304,6 +313,7 @@ where
                 "accountPolicy": {
                     "strategy": plan.account_selection_policy().strategy().as_str(),
                     "affinity": plan.account_selection_policy().account_affinity().as_str(),
+                    "migrateSessionOnAccountLoss": plan.account_selection_policy().migrate_session_on_account_loss(),
                     "maxAccountRotations": plan.account_selection_policy().max_account_rotations(),
                     "maxRoutingAttempts": plan.max_attempts().get(),
                     "maxConcurrentPerAccount": plan.account_selection_policy().max_concurrent_per_account().get(),
@@ -390,6 +400,7 @@ where
             last_observed_provider: None,
             pending_terminal_failure: None,
             pending_stream_failure: None,
+            session_protection,
             client_retry: None,
         };
 
@@ -562,6 +573,7 @@ pub struct ResponseExecutionSession<S: ?Sized> {
     pending_terminal_failure: Option<PendingTerminalFailure>,
     /// 已消费的流错误及其异步决策由会话持有，取消读取只暂停处理
     pending_stream_failure: Option<PendingStreamFailure>,
+    session_protection: Option<SessionGuard>,
     client_retry: Option<ClientRetryGuard>,
 }
 
@@ -1059,6 +1071,9 @@ where
                         Ok(events) if events.is_empty() => continue,
                         Ok(events) => {
                             // 成功终态交付后客户端即可续发工具结果，不能等流 EOF 或异步观测再清理
+                            if terminal && let Some(guard) = &mut self.session_protection {
+                                guard.success().await;
+                            }
                             if terminal && let Some(guard) = &mut self.client_retry {
                                 guard.success().await;
                             }
@@ -1097,6 +1112,28 @@ where
                 || self.account_rotations
                     < self.plan.account_selection_policy().max_account_rotations(),
         }
+    }
+
+    fn continuation_retry_after_limit(&self) -> Option<Duration> {
+        let pin = self.continuation.as_ref()?.pinned()?;
+        if self.continuation_attempt != ContinuationAttempt::Native
+            || self.account_selection.required_account().is_some()
+            || self.remaining_routing_attempts() <= 1
+            || self
+                .operation
+                .provider_session_state(pin.provider().as_str())
+                .is_none()
+        {
+            return None;
+        }
+        let used = self
+            .transient_retry_counts
+            .get(pin.account())
+            .copied()
+            .unwrap_or_default();
+        (used < self.plan.max_same_account_retries()
+            && self.plan.overload_retry_delay(used).is_some())
+        .then(|| self.plan.max_retry_after())
     }
 
     async fn prepare_attempt(&mut self) -> Result<Option<PullOutcome>, EngineError> {
@@ -1302,6 +1339,7 @@ where
             self.cancellation.clone(),
         )
         .with_continuation_attempt(self.continuation_attempt)
+        .with_continuation_retry_after_limit(self.continuation_retry_after_limit())
         .with_transport(attempt_transport);
         let trigger = if self.attempts == 0 {
             AttemptTrigger::Initial
@@ -1540,6 +1578,14 @@ where
         attempt_trace: &TraceContext,
     ) -> Result<PullOutcome, EngineError> {
         attempt_trace.record_provider_failure(&error);
+        let frozen = match self
+            .session_protection
+            .as_mut()
+            .and_then(|guard| guard.failure(candidate.provider().as_str(), &error))
+        {
+            Some(feedback) => feedback.await,
+            None => false,
+        };
         if matches!(
             self.continuation_attempt,
             ContinuationAttempt::RotateForClientReplay(_)
@@ -1600,7 +1646,7 @@ where
                 send_state: error.send_state(),
                 remaining_routing_attempts: budget.attempts_left,
                 remaining_deadline: Duration::ZERO,
-                retry_allowed: plan.retry.is_some(),
+                retry_allowed: !frozen && plan.retry.is_some(),
             })
             .await?;
         attempt_trace.record(
@@ -1782,17 +1828,20 @@ where
                     .is_some(),
             connection_rotation_reserved: current.connection_rotation_reserved,
         };
+        let transient_retries = self
+            .transient_retry_counts
+            .get(account)
+            .copied()
+            .unwrap_or_default();
         let budget = RetryBudget {
             routing: self.routing_budget(&error),
             max_same_account_retries: self.plan.max_same_account_retries(),
             credential_recovery_attempted: self
                 .credential_recovery_attempted_accounts
                 .contains(account),
-            transient_retries: self
-                .transient_retry_counts
-                .get(account)
-                .copied()
-                .unwrap_or_default(),
+            transient_retries,
+            overload_wait_action: self.plan.overload_wait_action,
+            configured_backoff: self.plan.overload_retry_delay(transient_retries),
             client_retry_failed: self
                 .client_retry
                 .as_ref()
@@ -1826,6 +1875,10 @@ where
             self.transient_retry_counts
                 .insert(account.clone(), budget.transient_retries.saturating_add(1));
         }
+        let session_feedback = self
+            .session_protection
+            .as_mut()
+            .and_then(|guard| guard.failure(current.metadata.provider().as_str(), &error));
         let retry = plan.action();
         let policy = self.apply_retry_policy(super::policy::RetryFacts {
             attempt_index: current.index,
@@ -1916,6 +1969,11 @@ where
                         store.mark_send_state(&request_id, send_state),
                     )
                     .await;
+                }
+                if let Some(feedback) = session_feedback
+                    && feedback.await
+                {
+                    return Ok(None);
                 }
                 let retryable = policy.await?;
                 if retryable && let Some(intermediate) = intermediate {
@@ -2177,6 +2235,9 @@ where
     async fn finish_success(&mut self) -> Result<(), EngineError> {
         if self.is_finalized() {
             return Ok(());
+        }
+        if let Some(guard) = &mut self.session_protection {
+            guard.success().await;
         }
         if let Some(guard) = &mut self.client_retry {
             guard.success().await;

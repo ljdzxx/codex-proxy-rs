@@ -57,7 +57,7 @@ const ID_HEADERS: &[&str] = &[
 
 fn scoped_id(scope: CorrelationScope<'_>, original: &str) -> String {
     let mut digest = Sha256::new();
-    // 会话与缓存跟随调用方，换号只改变认证和安装身份；后台请求保留账号域
+    // 出站保留的关联标识与缓存键跟随调用方，后台请求保留账号域
     match scope {
         CorrelationScope::ClientKey(key) => {
             digest.update(b"codex-client-key-correlation-v1\0");
@@ -198,6 +198,34 @@ fn scope_metadata(value: &mut Value, scope: CorrelationScope<'_>) {
     }
 }
 
+// 隐私规则改写过的轮次头参与 WS 连接匹配
+// 仅在本地摘要里补回首包省略的标识，工作区、轮次和隐私改写结果仍须匹配
+pub(super) fn switched_turn_metadata_profile(
+    value: &HeaderValue,
+    switch: &super::protocol::responses::AccountSwitch,
+    scope: CorrelationScope<'_>,
+) -> Option<String> {
+    if switch.turn_ids.is_empty() {
+        return None;
+    }
+    let mut metadata = serde_json::from_slice::<Map<String, Value>>(value.as_bytes()).ok()?;
+    for (index, name, id) in &switch.turn_ids {
+        if !metadata.contains_key(name) {
+            let id = if id.is_empty() {
+                String::new()
+            } else {
+                scoped_field_id(scope, name, id)
+            };
+            metadata.shift_insert(
+                (*index).min(metadata.len()),
+                name.clone(),
+                Value::String(id),
+            );
+        }
+    }
+    serialize_ascii_turn_metadata(&Value::Object(metadata))
+}
+
 pub(super) fn scope_headers(headers: &mut HeaderMap, scope: Option<CorrelationScope<'_>>) {
     let Some(scope) = scope else {
         return;
@@ -269,6 +297,7 @@ pub(super) fn scope_request(
     body: &mut Value,
     headers: &mut HeaderMap,
     scope: Option<CorrelationScope<'_>>,
+    omit_session_ids: bool,
     guardian: Option<CodexGuardianRole>,
 ) {
     scope_headers(headers, scope);
@@ -302,6 +331,19 @@ pub(super) fn scope_request(
             }
         }
     }
+    scope_git_context(body, (!omit_session_ids).then_some(scope));
+}
+
+// 只有 WS 增量续接需要先比较完整的 Git 上下文，再从待发送的尾部移除会话标识
+pub(super) fn omit_git_session_ids(fields: &mut Map<String, Value>) {
+    let mut body = Value::Object(std::mem::take(fields));
+    scope_git_context(&mut body, None);
+    if let Value::Object(restored) = body {
+        *fields = restored;
+    }
+}
+
+fn scope_git_context(body: &mut Value, scope: Option<CorrelationScope<'_>>) {
     // 只处理官方自动 Git 上下文的关联字段，不扫描普通用户输入和工具输出
     let Ok(targets) = locate_contexts(body, true, || Ok(())) else {
         return;
@@ -315,7 +357,14 @@ pub(super) fn scope_request(
         }
         let _ = rewrite_git_context(text, 1024 * 1024, |value| {
             Ok(value.as_object_mut().map_or(0, |object| {
-                map_fields(object, scope, &["sessionId", "threadId"])
+                if let Some(scope) = scope {
+                    map_fields(object, scope, &["sessionId", "threadId"])
+                } else {
+                    let before = object.len();
+                    object.remove("sessionId");
+                    object.remove("threadId");
+                    before - object.len()
+                }
             }))
         });
     }

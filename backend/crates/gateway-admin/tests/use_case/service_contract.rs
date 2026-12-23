@@ -234,6 +234,7 @@ fn sdk_settings_contract_matches_host_declarations() {
             "../gateway-core/src/account/error_protection.rs",
             &[
                 "AccountErrorProtection",
+                "SessionErrorProtection",
                 "AccountErrorRule",
                 "AccountErrorCondition",
                 "AccountErrorField",
@@ -248,6 +249,10 @@ fn sdk_settings_contract_matches_host_declarations() {
                 "PromptRewritePreviewRequest",
                 "PromptRewritePreviewResult",
             ][..],
+        ),
+        (
+            "../gateway-core/src/settings/values.rs",
+            &["OverloadWaitAction"][..],
         ),
         (
             "../gateway-core/src/settings/websocket.rs",

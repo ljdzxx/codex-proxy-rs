@@ -2,7 +2,7 @@ import type { RequestOptions } from '../../request'
 import type { RequestLocation, RequestLocationDetection } from '../../types/location'
 import type { ProviderRequestProfiles, ProviderRequestProfileUpdates } from '../../types/request-profile'
 import type { CodexPrivacyPolicy } from './privacy'
-import type { AccountErrorProtection } from './protection'
+import type { AccountErrorProtection, SessionErrorProtection } from './protection'
 import request from '../../request'
 
 export * from './backups'
@@ -21,6 +21,8 @@ export function detectRequestLocation() {
 }
 
 export type AccountAffinity = 'relaxed' | 'preferred' | 'strict'
+
+export type OverloadWaitAction = 'return_error' | 'switch_account' | 'retry_same_account'
 
 export type RotationStrategy = 'smart' | 'quota_reset_priority' | 'round_robin' | 'sticky'
 
@@ -103,6 +105,7 @@ export interface RuntimeSettings {
   maxConcurrentPerAccount: number
   openaiGuardianReservedConcurrency: number
   accountAffinity: AccountAffinity
+  migrateSessionOnAccountLoss: boolean
   maxAccountRotations: number
   maxSameAccountRetries: number
   sessionAffinityTtlHours: number
@@ -112,8 +115,11 @@ export interface RuntimeSettings {
   accountQueueTimeoutSeconds: number
   switchAccountOnQueueFailure: boolean
   maxRetryAfterSeconds: number
+  overloadWaitAction: OverloadWaitAction
+  overloadRetryDelaysSeconds: number[]
   responsesMaxDecompressedBodyBytes: number
   rotationStrategy: RotationStrategy
+  requireCodexClient: boolean
   minCodexDesktopVersion: string | null
   minCodexCliVersion: string | null
   usageRetentionDays: number
@@ -121,6 +127,7 @@ export interface RuntimeSettings {
   auditRetentionDays: number
   promptRewriteRules: PromptRewriteRule[]
   accountErrorProtection: AccountErrorProtection
+  sessionErrorProtection: SessionErrorProtection
   accountWarmupEnabled: boolean
   accountWarmupCron: string
   accountWarmupModel: string | null

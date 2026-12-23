@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, TimeDelta, Utc};
+use gateway_core::settings::OverloadWaitAction;
 use gateway_store::postgres::{
     PgRuntimeSettingsRepository, RuntimeSettingsRepository, RuntimeSettingsUpdate,
 };
@@ -38,19 +39,24 @@ pub(super) fn settings_with_margin(refresh_margin_seconds: u64) -> RuntimeSettin
             switch_account_on_queue_failure: false,
             max_same_account_retries: 3,
             max_retry_after_seconds: 240,
+            overload_wait_action: OverloadWaitAction::SwitchAccount,
+            overload_retry_delays_seconds: vec![30, 60, 120],
             openai_guardian_reserved_concurrency: 0,
             account_affinity: gateway_core::account::AccountAffinity::Relaxed,
+            migrate_session_on_account_loss: true,
             max_account_rotations: 3,
             session_affinity_ttl_hours: 24,
             responses_max_decompressed_body_bytes: 64 * 1024 * 1024,
             smart_scheduling: gateway_core::account::SmartSchedulingConfig::default(),
             quota_reset_window_weights: gateway_core::account::QuotaResetConfig::default(),
+            require_codex_client: false,
             min_codex_desktop_version: None,
             min_codex_cli_version: None,
             usage_retention_days: 31,
             ops_event_retention_days: 30,
             audit_retention_days: 90,
             prompt_rewrite_rules: Vec::new(),
+            session_error_protection: Default::default(),
             account_error_protection: enabled_protection(),
             account_warmup_enabled: false,
             account_warmup_cron: "0 8 * * *".to_owned(),
@@ -403,12 +409,22 @@ fn runtime_settings_reject_non_semver_client_min() {
 }
 
 #[tokio::test]
-async fn client_min_versions_should_round_trip_as_nullable_settings() {
+async fn codex_client_requirement_and_minimum_versions_round_trip_into_the_snapshot() {
+    use gateway_store::postgres::{PgRuntimeSnapshotRepository, RuntimeSnapshotRepository};
     let Some(database) = TestDatabase::create("client_min_versions").await else {
         return;
     };
     let repository = PgRuntimeSettingsRepository::new(database.pool.clone());
     let mut update = settings_with_margin(3_600);
+    assert!(
+        !repository
+            .load_runtime_settings()
+            .await
+            .unwrap()
+            .values
+            .require_codex_client
+    );
+    update.values.require_codex_client = true;
     update.values.min_codex_desktop_version = Some("26.825.6671".to_owned());
     update.values.min_codex_cli_version = Some("0.40.0".to_owned());
 
@@ -421,6 +437,12 @@ async fn client_min_versions_should_round_trip_as_nullable_settings() {
         .await
         .expect("load client min versions");
 
+    assert!(settings.values.require_codex_client);
+    let snapshot = PgRuntimeSnapshotRepository::new(database.pool.clone())
+        .load_runtime_snapshot()
+        .await
+        .unwrap();
+    assert!(snapshot.settings.require_codex_client());
     assert_eq!(
         settings.values.min_codex_desktop_version.as_deref(),
         Some("26.825.6671")
@@ -544,14 +566,32 @@ async fn retry_limits_default_and_updates_reach_the_runtime_snapshot() {
     let initial = repository.load_runtime_settings().await.unwrap().values;
     assert_eq!(initial.max_same_account_retries, 3);
     assert_eq!(initial.max_retry_after_seconds, 240);
-    for (limit, retries) in [(60, 0), (0, 31), (u32::MAX, 2)] {
+    assert_eq!(
+        initial.overload_wait_action,
+        OverloadWaitAction::SwitchAccount
+    );
+    assert_eq!(initial.overload_retry_delays_seconds, [30, 60, 120]);
+    for (limit, retries, action, delays) in [
+        (60, 0, OverloadWaitAction::SwitchAccount, vec![]),
+        (0, 31, OverloadWaitAction::ReturnError, vec![231; 40]),
+        (
+            u32::MAX,
+            2,
+            OverloadWaitAction::RetrySameAccount,
+            vec![0, 121, 121, 2121, u32::MAX],
+        ),
+    ] {
         let mut update = settings_with_margin(300);
         update.values.max_same_account_retries = retries;
         update.values.max_retry_after_seconds = limit;
+        update.values.overload_wait_action = action;
+        update.values.overload_retry_delays_seconds = delays.clone();
         repository.update_runtime_settings(update).await.unwrap();
         let saved = repository.load_runtime_settings().await.unwrap().values;
         assert_eq!(saved.max_same_account_retries, retries);
         assert_eq!(saved.max_retry_after_seconds, limit);
+        assert_eq!(saved.overload_wait_action, action);
+        assert_eq!(saved.overload_retry_delays_seconds, delays);
         let snapshot = PgRuntimeSnapshotRepository::new(database.pool.clone())
             .load_runtime_snapshot()
             .await
@@ -559,8 +599,20 @@ async fn retry_limits_default_and_updates_reach_the_runtime_snapshot() {
         let values = serde_json::to_value(snapshot.settings).unwrap();
         assert_eq!(values["max_same_account_retries"], retries);
         assert_eq!(values["max_retry_after_seconds"], limit);
+        assert_eq!(values["overload_wait_action"], action.as_str());
+        assert_eq!(
+            values["overload_retry_delays_seconds"],
+            serde_json::json!(delays)
+        );
     }
     for invalid in [-1_i64, i64::from(u32::MAX) + 1] {
+        assert!(
+            sqlx::query("update runtime_settings set overload_retry_delays_seconds = array[$1::bigint] where id = 1")
+                .bind(invalid)
+                .execute(&database.pool)
+                .await
+                .is_err()
+        );
         assert!(
             sqlx::query("update runtime_settings set max_retry_after_seconds = $1 where id = 1")
                 .bind(invalid)
@@ -1295,6 +1347,7 @@ async fn account_affinity_defaults_and_updates_reach_the_snapshot() {
     let repository = PgRuntimeSettingsRepository::new(database.pool.clone());
     let before = repository.load_runtime_settings().await.unwrap();
     assert_eq!(before.values.account_affinity, AccountAffinity::Strict);
+    assert!(before.values.migrate_session_on_account_loss);
     assert_eq!(before.values.max_account_rotations, 3);
     assert_eq!(before.values.session_affinity_ttl_hours, 24);
     for (mode, budget, ttl) in [
@@ -1304,6 +1357,8 @@ async fn account_affinity_defaults_and_updates_reach_the_snapshot() {
     ] {
         let mut update = settings_with_margin(3600);
         update.values.account_affinity = mode;
+        let migrate = mode != AccountAffinity::Preferred;
+        update.values.migrate_session_on_account_loss = migrate;
         update.values.max_account_rotations = budget;
         update.values.session_affinity_ttl_hours = ttl;
         repository.update_runtime_settings(update).await.unwrap();
@@ -1332,6 +1387,8 @@ async fn account_affinity_defaults_and_updates_reach_the_snapshot() {
         );
         assert!(snapshot.config_revision > before.config_revision);
         assert_eq!(loaded.values.session_affinity_ttl_hours, ttl);
+        assert_eq!(loaded.values.migrate_session_on_account_loss, migrate);
+        assert_eq!(snapshot_values["migrate_session_on_account_loss"], migrate);
         assert_eq!(snapshot_values["session_affinity_ttl_hours"], ttl);
     }
     let mut invalid = settings_with_margin(3600);
@@ -1395,8 +1452,20 @@ async fn protection_revision_tracks_only_policy_changes_and_survives_return_to_p
     let initial = repository.load_runtime_settings().await.unwrap();
     assert!(!initial.values.account_error_protection.enabled);
     assert!(initial.values.account_error_protection.rules.is_empty());
-    let a = settings_with_margin(300);
+    assert_eq!(initial.values.session_error_protection, Default::default());
+    let session_revision = || {
+        sqlx::query_scalar::<_, i64>(
+            "select session_error_protection_revision from runtime_settings where id=1",
+        )
+        .fetch_one(&database.pool)
+    };
+    let initial_session = session_revision().await.unwrap();
+    let mut a = settings_with_margin(300);
+    a.values.session_error_protection.enabled = true;
+    a.values.session_error_protection.rules = enabled_protection().rules;
     repository.update_runtime_settings(a.clone()).await.unwrap();
+    let active_session = session_revision().await.unwrap();
+    assert!(active_session > initial_session);
     let first = repository.load_runtime_settings().await.unwrap();
     assert_eq!(
         first.account_error_protection_revision,
@@ -1404,6 +1473,7 @@ async fn protection_revision_tracks_only_policy_changes_and_survives_return_to_p
     );
     let mut unrelated = a.clone();
     unrelated.values.max_concurrent_per_account = 17;
+    unrelated.values.session_error_protection.message = "请稍后再试".into();
     repository.update_runtime_settings(unrelated).await.unwrap();
     let same = repository.load_runtime_settings().await.unwrap();
     assert_eq!(
@@ -1411,6 +1481,8 @@ async fn protection_revision_tracks_only_policy_changes_and_survives_return_to_p
         first.account_error_protection_revision
     );
     assert!(same.config_revision > first.config_revision);
+    assert_eq!(same.values.session_error_protection.message, "请稍后再试");
+    assert_eq!(session_revision().await.unwrap(), active_session);
     let mut b = a.clone();
     b.values.account_error_protection.rules[0].conditions[0].values =
         vec![Some("different_code".into())];
@@ -1424,6 +1496,12 @@ async fn protection_revision_tracks_only_policy_changes_and_survives_return_to_p
     assert!(
         final_settings.account_error_protection_revision > same.account_error_protection_revision
     );
+    assert_eq!(session_revision().await.unwrap(), active_session);
+    let mut disable = settings_with_margin(300);
+    disable.values.session_error_protection = first.values.session_error_protection;
+    disable.values.session_error_protection.enabled = false;
+    repository.update_runtime_settings(disable).await.unwrap();
+    assert!(session_revision().await.unwrap() > active_session);
     database.close().await;
 }
 

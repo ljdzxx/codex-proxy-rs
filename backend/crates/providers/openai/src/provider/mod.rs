@@ -540,16 +540,6 @@ impl Provider for CodexProvider {
         Ok(binding.is_none_or(|binding| scope.allows(binding.account_id())))
     }
 
-    fn compile_privacy_policy(
-        &self,
-        policy: &gateway_core::settings::privacy::CodexPrivacyPolicy,
-    ) -> Result<
-        Arc<dyn gateway_core::settings::privacy::CompiledPrivacyPolicy>,
-        gateway_core::settings::privacy::PrivacyError,
-    > {
-        crate::transport::privacy::compile(policy)
-    }
-
     fn resolve_request_profile(
         &self,
         configuration: &gateway_core::account::OpaqueProviderData,
@@ -852,7 +842,7 @@ impl Provider for CodexProvider {
             });
         if let ContinuationAttempt::RotateForClientReplay(trigger) = context.continuation_attempt()
             && (selection_session_affinity.is_none()
-                || (trigger == ClientReplayTrigger::UpstreamCapacity
+                || (trigger == ClientReplayTrigger::RetryAfterExceeded
                     && context.account_selection_policy().account_affinity()
                         == AccountAffinity::Relaxed))
         {
@@ -981,7 +971,7 @@ impl Provider for CodexProvider {
                     == Some(CodexGuardianRole::Housekeeper))
             && let Some(tier) = fast_policy_tier(
                 context.fast_mode_for_account(lease.account_id(), upstream_model.as_str()),
-                payload.body().get("service_tier").and_then(Value::as_str),
+                payload.body().get("service_tier"),
                 |tier| lease.advertises_tier(upstream_model, tier),
             )
         {

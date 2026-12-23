@@ -29,6 +29,16 @@ pub struct AccountErrorProtection {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionErrorProtection {
+    pub enabled: bool,
+    pub rules: Vec<AccountErrorRule>,
+    pub threshold: u32,
+    pub window_seconds: u64,
+    pub duration_seconds: u64,
+    pub message: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AccountErrorRule {
     pub id: String,
     pub name: String,
@@ -84,6 +94,13 @@ pub struct PromptRewritePreviewRequest {
 pub struct PromptRewritePreviewResult {
     pub matched: bool,
     pub output: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverloadWaitAction {
+    ReturnError,
+    SwitchAccount,
+    RetrySameAccount,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -208,13 +225,17 @@ pub struct RuntimeSettings {
     pub switch_account_on_queue_failure: bool,
     pub max_same_account_retries: u32,
     pub max_retry_after_seconds: u32,
+    pub overload_wait_action: OverloadWaitAction,
+    pub overload_retry_delays_seconds: Vec<u32>,
     pub openai_guardian_reserved_concurrency: u32,
     pub account_affinity: AccountAffinity,
+    pub migrate_session_on_account_loss: bool,
     pub max_account_rotations: u32,
     pub session_affinity_ttl_hours: u32,
     pub responses_max_decompressed_body_bytes: u64,
     pub smart_scheduling: SmartSchedulingConfig,
     pub quota_reset_window_weights: QuotaResetConfig,
+    pub require_codex_client: bool,
     pub min_codex_desktop_version: Option<String>,
     pub min_codex_cli_version: Option<String>,
     pub usage_retention_days: u32,
@@ -222,6 +243,7 @@ pub struct RuntimeSettings {
     pub audit_retention_days: u32,
     pub prompt_rewrite_rules: Vec<PromptRewriteRule>,
     pub account_error_protection: AccountErrorProtection,
+    pub session_error_protection: SessionErrorProtection,
     pub account_warmup_enabled: bool,
     pub account_warmup_cron: String,
     pub account_warmup_model: Option<String>,
@@ -255,13 +277,17 @@ pub struct ReplaceRuntimeSettings {
     pub switch_account_on_queue_failure: bool,
     pub max_same_account_retries: u32,
     pub max_retry_after_seconds: u32,
+    pub overload_wait_action: OverloadWaitAction,
+    pub overload_retry_delays_seconds: Vec<u32>,
     pub openai_guardian_reserved_concurrency: u32,
     pub account_affinity: AccountAffinity,
+    pub migrate_session_on_account_loss: bool,
     pub max_account_rotations: u32,
     pub session_affinity_ttl_hours: u32,
     pub responses_max_decompressed_body_bytes: u64,
     pub smart_scheduling: SmartSchedulingConfig,
     pub quota_reset_window_weights: QuotaResetConfig,
+    pub require_codex_client: bool,
     pub min_codex_desktop_version: Option<String>,
     pub min_codex_cli_version: Option<String>,
     pub usage_retention_days: u32,
@@ -269,6 +295,7 @@ pub struct ReplaceRuntimeSettings {
     pub audit_retention_days: u32,
     pub prompt_rewrite_rules: Vec<PromptRewriteRule>,
     pub account_error_protection: AccountErrorProtection,
+    pub session_error_protection: SessionErrorProtection,
     pub account_warmup_enabled: bool,
     pub account_warmup_cron: String,
     pub account_warmup_model: Option<String>,
@@ -486,13 +513,17 @@ impl From<RuntimeSettings> for ReplaceRuntimeSettings {
             switch_account_on_queue_failure: settings.switch_account_on_queue_failure,
             max_same_account_retries: settings.max_same_account_retries,
             max_retry_after_seconds: settings.max_retry_after_seconds,
+            overload_wait_action: settings.overload_wait_action,
+            overload_retry_delays_seconds: settings.overload_retry_delays_seconds,
             openai_guardian_reserved_concurrency: settings.openai_guardian_reserved_concurrency,
             account_affinity: settings.account_affinity,
+            migrate_session_on_account_loss: settings.migrate_session_on_account_loss,
             max_account_rotations: settings.max_account_rotations,
             session_affinity_ttl_hours: settings.session_affinity_ttl_hours,
             responses_max_decompressed_body_bytes: settings.responses_max_decompressed_body_bytes,
             smart_scheduling: settings.smart_scheduling,
             quota_reset_window_weights: settings.quota_reset_window_weights,
+            require_codex_client: settings.require_codex_client,
             min_codex_desktop_version: settings.min_codex_desktop_version,
             min_codex_cli_version: settings.min_codex_cli_version,
             usage_retention_days: settings.usage_retention_days,
@@ -500,6 +531,7 @@ impl From<RuntimeSettings> for ReplaceRuntimeSettings {
             audit_retention_days: settings.audit_retention_days,
             prompt_rewrite_rules: settings.prompt_rewrite_rules,
             account_error_protection: settings.account_error_protection,
+            session_error_protection: settings.session_error_protection,
             account_warmup_enabled: settings.account_warmup_enabled,
             account_warmup_cron: settings.account_warmup_cron,
             account_warmup_model: settings.account_warmup_model,
